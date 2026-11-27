@@ -3,12 +3,16 @@
 - 실행 방법: .venv\\Scripts\\streamlit.exe run app.py
 """
 
+import re
+from datetime import datetime
 from html import escape
+from io import BytesIO
 from pathlib import Path
 
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from openpyxl.styles import Font
 
 # ---------------------------------------------------------------
 # 1. 화면 기본 설정
@@ -47,17 +51,138 @@ METRICS = {
 
 
 # ---------------------------------------------------------------
-# 2. 데이터 불러오기
-#    @st.cache_data: 한 번 읽은 엑셀을 기억해 두어, 화면을 바꿀 때마다 다시 읽지 않게 함
+# 2. 데이터 불러오기·검사 (샘플 데이터와 업로드 파일 모두 같은 검사를 거침)
 # ---------------------------------------------------------------
-@st.cache_data
-def load_monthly(path: Path) -> pd.DataFrame:
-    return pd.read_excel(path, sheet_name="월별실적")
+# 엑셀 양식: 시트 이름 → (모든 열, 숫자여야 하는 열)
+SHEET_SPEC = {
+    "월별실적": (
+        ["월", "사업장", "판매량", "판매계획량", "매출액", "매출계획", "영업이익", "영업이익계획"],
+        ["판매량", "판매계획량", "매출액", "매출계획", "영업이익", "영업이익계획"],
+    ),
+    "거래처별판매": (
+        ["월", "사업장", "거래처구분", "판매량", "판매단가", "수금계획", "수금실적"],
+        ["판매량", "판매단가", "수금계획", "수금실적"],
+    ),
+    "예산실적": (
+        ["월", "사업장", "비용구분", "계정과목", "계획예산", "실행예산"],
+        ["계획예산", "실행예산"],
+    ),
+}
+MAX_PROBLEMS_SHOWN = 15  # 문제가 많을 때 화면에 보여줄 최대 개수
+
+
+def normalize_month(value) -> str | None:
+    """'월' 칸을 '2026-10' 형식 글자로 통일. 알아볼 수 없으면 None
+    (엑셀이 2026-10을 날짜로 바꿔 저장한 경우, '2026년 10월', '2026.10'도 허용)"""
+    if isinstance(value, (pd.Timestamp, datetime)):
+        return value.strftime("%Y-%m")
+    match = re.fullmatch(r"\s*(\d{4})\s*[-./년]\s*(\d{1,2})\s*월?\s*", str(value))
+    if match and 1 <= int(match.group(2)) <= 12:
+        return f"{match.group(1)}-{int(match.group(2)):02d}"
+    return None
+
+
+def clean_sheets(raw: dict[str, pd.DataFrame]) -> tuple[dict[str, pd.DataFrame], list[str]]:
+    """엑셀 시트들을 검사하고 정리. (정리된 시트들, 문제 목록)을 돌려줌. 문제 목록이 비어 있어야 사용 가능
+    - 시트·열 이름이 양식과 같은지
+    - '월'이 '연도-월' 형식인지
+    - 숫자 칸에 글자가 섞이지 않았는지 (천 단위 쉼표 '1,234'는 숫자로 인정)"""
+    problems = []
+    missing_sheets = [name for name in SHEET_SPEC if name not in raw]
+    if missing_sheets:
+        problems.append(
+            f"시트가 없습니다: {', '.join(missing_sheets)} "
+            f"(올린 파일의 시트: {', '.join(map(str, raw)) or '없음'})"
+        )
+
+    cleaned = {}
+    for name, (columns, numeric_cols) in SHEET_SPEC.items():
+        if name not in raw:
+            continue
+        df = raw[name].copy()
+        df.columns = [str(c).strip() for c in df.columns]
+        missing_cols = [c for c in columns if c not in df.columns]
+        if missing_cols:
+            problems.append(f"'{name}' 시트에 없는 열: {', '.join(missing_cols)}")
+            continue
+        df = df[columns].dropna(how="all")  # 완전히 빈 줄은 무시
+        excel_row = df.index + 2            # 엑셀 줄 번호 (1행은 열 이름)
+
+        # 월: '2026-10' 형식으로 통일
+        months = df["월"].map(lambda v: None if pd.isna(v) else normalize_month(v))
+        for row, value in zip(excel_row[months.isna()], df.loc[months.isna(), "월"]):
+            shown = "빈칸" if pd.isna(value) else f"'{value}'"
+            problems.append(f"'{name}' 시트 {row}번째 줄 '월' 칸: {shown} → 2026-10 같은 '연도-월' 형식이어야 합니다")
+        df["월"] = months
+
+        # 글자 열: 앞뒤 빈칸 제거
+        for col in [c for c in columns if c not in numeric_cols and c != "월"]:
+            df[col] = df[col].where(df[col].isna(), df[col].astype(str).str.strip())
+
+        # 숫자 열: 글자가 섞인 칸 찾기
+        for col in numeric_cols:
+            text = df[col].astype("string").str.replace(",", "", regex=False).str.strip()
+            numbers = pd.to_numeric(text, errors="coerce")
+            bad = df[col].notna() & text.ne("").fillna(False) & numbers.isna()
+            for row, value in zip(excel_row[bad], df.loc[bad, col]):
+                problems.append(f"'{name}' 시트 {row}번째 줄 '{col}' 칸: '{value}' → 숫자가 아닙니다")
+            df[col] = numbers
+        cleaned[name] = df.reset_index(drop=True)
+
+    if not problems and cleaned["월별실적"]["판매량"].isna().all():
+        problems.append("'월별실적' 시트에 실적(판매량)이 들어 있는 달이 하나도 없습니다")
+    return cleaned, problems
+
+
+@st.cache_data  # 샘플 파일은 한 번 읽어 기억해 둠 (업로드 파일은 기억 저장소에 넣지 않음)
+def load_sample(path: Path) -> dict[str, pd.DataFrame]:
+    cleaned, _ = clean_sheets(pd.read_excel(path, sheet_name=None))
+    return cleaned
+
+
+def read_upload(uploaded) -> tuple[dict[str, pd.DataFrame], list[str]]:
+    """업로드한 엑셀을 읽고 검사. 결과는 이 화면(세션)의 st.session_state에만 보관하고 서버에 저장하지 않음
+    같은 파일이면 화면이 바뀔 때마다 다시 읽지 않도록 파일 번호(file_id)로 확인"""
+    saved = st.session_state.get("upload")
+    if saved and saved["file_id"] == uploaded.file_id:
+        return saved["data"], saved["problems"]
+    try:
+        raw = pd.read_excel(uploaded, sheet_name=None)
+        data, problems = clean_sheets(raw)
+    except Exception:
+        data, problems = {}, ["엑셀 파일을 읽을 수 없습니다. .xlsx 형식의 엑셀 파일인지 확인해 주세요."]
+    st.session_state["upload"] = {"file_id": uploaded.file_id, "data": data, "problems": problems}
+    return data, problems
 
 
 @st.cache_data
-def load_budget(path: Path) -> pd.DataFrame:
-    return pd.read_excel(path, sheet_name="예산실적")
+def make_template() -> bytes:
+    """업로드 양식 엑셀: 3개 시트, 열 이름, 예시 2줄 (월 칸은 '글자' 서식이라 엑셀이 날짜로 바꾸지 않음)"""
+    examples = {
+        "월별실적": [
+            ["2026-11", "A레미콘", 36000, 36960, 3820.5, 3921.1, 330.2, 345.1],
+            ["2026-11", "B레미콘", 29800, 30590, 3040.0, 3119.3, 205.4, 212.1],
+        ],
+        "거래처별판매": [
+            ["2026-11", "A레미콘", "법인", 21600, 106400, 2250.3, 2180.7],
+            ["2026-11", "A레미콘", "개인단종", 9000, 103700, 920.5, 880.2],
+        ],
+        "예산실적": [
+            ["2026-11", "A레미콘", "제조경비", "원재료비", 2300.0, 2280.5],
+            ["2026-11", "A레미콘", "판관비", "급여", 120.0, 118.3],
+        ],
+    }
+    buffer = BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        for name, (columns, _) in SHEET_SPEC.items():
+            pd.DataFrame(examples[name], columns=columns).to_excel(writer, sheet_name=name, index=False)
+            sheet = writer.sheets[name]
+            for cell in sheet[1]:  # 열 이름 줄: 굵게, 칸 너비
+                cell.font = Font(bold=True)
+                sheet.column_dimensions[cell.column_letter].width = max(12, len(str(cell.value)) * 2 + 4)
+            for row in range(2, 501):  # 월 칸(A열)은 글자 서식
+                sheet.cell(row=row, column=1).number_format = "@"
+    return buffer.getvalue()
 
 
 def to_korean_month(ym: str) -> str:
@@ -386,6 +511,8 @@ def budget_report_table(accounts: pd.DataFrame) -> pd.DataFrame:
     parts = []
     for cost_type in ["제조경비", "판관비"]:
         group = accounts[accounts["비용구분"] == cost_type].sort_values("당월 집행률", ascending=False)
+        if group.empty:  # 업로드 파일에 이 비용구분이 없으면 소계 줄도 만들지 않음
+            continue
         parts += [group, total_row(group, f"{cost_type} 소계")]
     parts.append(total_row(accounts, "합계"))
     # 소계·합계 줄의 잔액·집행률은 더한 금액으로 다시 계산 (계정 비율의 평균이 아님)
@@ -496,7 +623,32 @@ def budget_report_html(report: pd.DataFrame, label: str) -> str:
 # ---------------------------------------------------------------
 # 7. 화면 그리기
 # ---------------------------------------------------------------
-monthly = load_monthly(DATA_FILE)
+# ---------------- 사이드바: 데이터 선택 (화면 5. 엑셀 업로드) ----------------
+data = load_sample(DATA_FILE)
+data_label = "샘플 데이터 (가상)"
+upload_problems: list[str] = []
+
+with st.sidebar:
+    st.header("데이터")
+    uploaded = st.file_uploader(
+        "월 마감 엑셀 업로드", type=["xlsx"],
+        help="업로드 양식과 같은 시트·열 이름의 엑셀을 올리면 대시보드 전체가 그 데이터로 바뀝니다. "
+             "파일은 서버에 저장되지 않고, 이 화면을 보는 동안에만 사용됩니다.",
+    )
+    if uploaded is None:
+        st.session_state.pop("upload", None)  # 파일을 지우면 기억해 둔 업로드 데이터도 지움
+    else:
+        upload_data, upload_problems = read_upload(uploaded)
+        if not upload_problems:
+            data, data_label = upload_data, f"업로드: {uploaded.name}"
+    st.download_button(
+        "업로드 양식 다운로드", data=make_template(), file_name="실적예산_업로드양식.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        icon=":material/download:", width="stretch", on_click="ignore",
+    )
+
+monthly = data["월별실적"]
+budget = data["예산실적"]
 
 # 실적이 있는 달만 기준월로 고를 수 있음 (최근 월이 맨 위 = 기본값)
 actual_months = sorted(monthly.dropna(subset=["판매량"])["월"].unique(), reverse=True)
@@ -506,7 +658,28 @@ with st.sidebar:
     selected = st.selectbox("기준월", actual_months, index=0, format_func=to_korean_month)
 
 st.title("레미콘 계열사 월별 실적 대시보드")
-st.caption(f"기준월: {to_korean_month(selected)} · 4개 사업장(A·B·C·D레미콘) 합계 · 가상 데이터")
+
+# 지금 보고 있는 데이터 표시
+if data_label.startswith("업로드"):
+    st.badge(data_label, icon=":material/upload_file:", color="blue")
+else:
+    st.badge(data_label, icon=":material/science:", color="gray")
+
+# 업로드 파일에 문제가 있으면: 무엇이 틀렸는지 알려주고 샘플 데이터 유지
+if upload_problems:
+    shown = upload_problems[:MAX_PROBLEMS_SHOWN]
+    more = len(upload_problems) - len(shown)
+    body = "\n".join(f"- {p}" for p in shown)
+    if more > 0:
+        body += f"\n- 외 {more}건"
+    st.error(
+        body + "\n\n파일을 고친 뒤 다시 올려 주세요. 지금은 샘플 데이터를 보여줍니다.",
+        title=f"업로드한 파일({uploaded.name})을 사용할 수 없습니다 · 문제 {len(upload_problems)}건",
+        icon=":material/error:",
+    )
+
+site_count = monthly["사업장"].nunique()
+st.caption(f"기준월: {to_korean_month(selected)} · {site_count}개 사업장 합계")
 
 st.subheader("요약 KPI")
 
@@ -633,45 +806,52 @@ st.subheader("예산 집행 모니터링")
 
 budget_site = st.segmented_control(
     "사업장", site_options, default="전체", required=True, key="budget_site")
-accounts = budget_by_account(load_budget(DATA_FILE), budget_site, selected)
+site_budget = budget if budget_site == "전체" else budget[budget["사업장"] == budget_site]
+has_budget = site_budget.loc[site_budget["월"] == selected, "실행예산"].notna().any()
 
-# 상단 요약: 제조경비·판관비·합계, 당월과 누적을 나란히
-summary_config = {
-    "계획예산": st.column_config.NumberColumn("계획예산 (백만원)", format="%,.1f"),
-    "실행예산": st.column_config.NumberColumn("실행예산 (백만원)", format="%,.1f"),
-    "집행률": st.column_config.NumberColumn("집행률", format="%.1f%%"),
-}
-sum_left, sum_right = st.columns(2)
-for col, period, title in [
-    (sum_left, "당월", f"당월 ({to_korean_month(selected)})"),
-    (sum_right, "누적", f"누적 ({base_year}년 1월∼{base_month}월)"),
-]:
-    with col:
-        st.markdown(f"**{title} · {budget_site}**")
-        summary = budget_summary(accounts, period)
-        st.dataframe(
-            summary.style.apply(bold_total_label, axis=1).map(budget_rate_style, subset=["집행률"]),
-            hide_index=True,
-            column_config=summary_config,
-            alt=f"{title} {budget_site} 비용구분별 예산 집행 요약",
-        )
-
-# 예산 초과 계정 경고 박스 (당월 기준)
-over = accounts[accounts["당월 집행률"].map(is_over_budget)]
-if over.empty:
-    st.success("당월 예산을 초과한 계정이 없습니다.", title="초과 계정 없음", icon=":material/check_circle:")
+if not has_budget:  # 업로드 파일에 그 달 예산이 없을 때
+    st.info(f"{to_korean_month(selected)} · {budget_site}의 예산 실적 데이터가 없습니다.",
+            icon=":material/info:")
 else:
-    names = ", ".join(f"{r['계정과목']}({r['당월 집행률']:.1f}%)" for _, r in over.iterrows())
-    st.error(names, title=f"예산 초과 계정 {len(over)}개 (당월)", icon=":material/warning:")
+    accounts = budget_by_account(budget, budget_site, selected)
 
-# 계정별 표 (보고서 형식): 비용구분별 계정 → 소계, 맨 아래 합계
-# 셀 병합(세로·가로로 칸 합치기)은 Streamlit 표 기능에 없어서, HTML 표를 직접 만들어 st.html로 표시
-st.html(budget_report_html(
-    budget_report_table(accounts),
-    label=f"{to_korean_month(selected)} {budget_site} 계정별 예산 집행 현황",
-))
-st.caption(
-    "금액 단위: 백만원. 예산 잔액 = 계획예산 − 실행예산, 집행률 = 실행예산 ÷ 계획예산 × 100. "
-    "집행률 열은 옅은 주황 배경으로 구분하고, 100% 초과 집행률과 마이너스 잔액(예산 초과 사용)은 "
-    "빨간 굵은 글씨로 표시합니다. 비용구분 안에서는 당월 집행률 높은 순으로 정렬합니다."
-)
+    # 상단 요약: 제조경비·판관비·합계, 당월과 누적을 나란히
+    summary_config = {
+        "계획예산": st.column_config.NumberColumn("계획예산 (백만원)", format="%,.1f"),
+        "실행예산": st.column_config.NumberColumn("실행예산 (백만원)", format="%,.1f"),
+        "집행률": st.column_config.NumberColumn("집행률", format="%.1f%%"),
+    }
+    sum_left, sum_right = st.columns(2)
+    for col, period, title in [
+        (sum_left, "당월", f"당월 ({to_korean_month(selected)})"),
+        (sum_right, "누적", f"누적 ({base_year}년 1월∼{base_month}월)"),
+    ]:
+        with col:
+            st.markdown(f"**{title} · {budget_site}**")
+            summary = budget_summary(accounts, period)
+            st.dataframe(
+                summary.style.apply(bold_total_label, axis=1).map(budget_rate_style, subset=["집행률"]),
+                hide_index=True,
+                column_config=summary_config,
+                alt=f"{title} {budget_site} 비용구분별 예산 집행 요약",
+            )
+
+    # 예산 초과 계정 경고 박스 (당월 기준)
+    over = accounts[accounts["당월 집행률"].map(is_over_budget)]
+    if over.empty:
+        st.success("당월 예산을 초과한 계정이 없습니다.", title="초과 계정 없음", icon=":material/check_circle:")
+    else:
+        names = ", ".join(f"{r['계정과목']}({r['당월 집행률']:.1f}%)" for _, r in over.iterrows())
+        st.error(names, title=f"예산 초과 계정 {len(over)}개 (당월)", icon=":material/warning:")
+
+    # 계정별 표 (보고서 형식): 비용구분별 계정 → 소계, 맨 아래 합계
+    # 셀 병합(세로·가로로 칸 합치기)은 Streamlit 표 기능에 없어서, HTML 표를 직접 만들어 st.html로 표시
+    st.html(budget_report_html(
+        budget_report_table(accounts),
+        label=f"{to_korean_month(selected)} {budget_site} 계정별 예산 집행 현황",
+    ))
+    st.caption(
+        "금액 단위: 백만원. 예산 잔액 = 계획예산 − 실행예산, 집행률 = 실행예산 ÷ 계획예산 × 100. "
+        "집행률 열은 옅은 주황 배경으로 구분하고, 100% 초과 집행률과 마이너스 잔액(예산 초과 사용)은 "
+        "빨간 굵은 글씨로 표시합니다. 비용구분 안에서는 당월 집행률 높은 순으로 정렬합니다."
+    )
