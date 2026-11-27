@@ -27,6 +27,23 @@ TOOLTIP_LABEL = "#777777"    # 항목명 (회색)
 TOOLTIP_BORDER = "#dddddd"   # 테두리 (옅은 회색)
 GAP = " " * 4           # 줄바꿈 없는 빈칸 4개
 
+# 모든 그래프가 함께 쓰는 툴팁 모양: 흰 배경, 옅은 회색 테두리, 글자 14
+TOOLTIP_STYLE = dict(
+    bgcolor="white",
+    bordercolor=TOOLTIP_BORDER,
+    font=dict(size=14, color=TOOLTIP_TEXT),
+    align="left",
+)
+
+# 월별 추이: 작년 실적 선 색 (회색)과 지표별 설정
+LAST_YEAR_COLOR = "#9e9e9e"
+METRICS = {
+    # 지표: (실적 열, 계획 열, 단위, 숫자 형식)
+    "판매량": dict(actual="판매량", plan="판매계획량", unit="㎥", fmt=",.0f"),
+    "매출액": dict(actual="매출액", plan="매출계획", unit="백만원", fmt=",.1f"),
+    "영업이익": dict(actual="영업이익", plan="영업이익계획", unit="백만원", fmt=",.1f"),
+}
+
 
 # ---------------------------------------------------------------
 # 2. 데이터 불러오기
@@ -190,12 +207,7 @@ def plan_vs_actual_chart(
         bargroupgap=0.08,         # 계획·실적 막대 사이 간격
         barcornerradius=4,        # 막대 끝을 살짝 둥글게
         hovermode="closest",      # 마우스를 올린 막대에 툴팁 하나만
-        hoverlabel=dict(          # 툴팁 모양: 흰 배경, 옅은 회색 테두리, 글자 14
-            bgcolor="white",
-            bordercolor=TOOLTIP_BORDER,
-            font=dict(size=14, color=TOOLTIP_TEXT),
-            align="left",
-        ),
+        hoverlabel=TOOLTIP_STYLE,
         height=340,
         margin=dict(t=30, b=10, l=10, r=10),
         legend=dict(orientation="h", x=0, y=1.12),
@@ -214,7 +226,119 @@ def red_if_below_plan(value: float) -> str:
 
 
 # ---------------------------------------------------------------
-# 5. 화면 그리기
+# 5. 월별 추이용 계산·그래프
+# ---------------------------------------------------------------
+def yearly_table(df: pd.DataFrame, site: str, metric: str, year: int) -> pd.DataFrame:
+    """1~12월 표: 올해 실적, 작년 실적, 올해 계획 (사업장 '전체'면 4곳 합계)"""
+    m = METRICS[metric]
+    rows = df if site == "전체" else df[df["사업장"] == site]
+    # min_count=1: 실적이 비어 있는 달(2026년 11~12월)을 0이 아닌 '빈 값'으로 유지
+    by_month = rows.groupby("월")[[m["actual"], m["plan"]]].sum(min_count=1)
+    this_year = by_month.reindex([f"{year}-{mm:02d}" for mm in range(1, 13)])
+    last_year = by_month.reindex([f"{year - 1}-{mm:02d}" for mm in range(1, 13)])
+    return pd.DataFrame({
+        "월": range(1, 13),
+        "올해 실적": this_year[m["actual"]].to_numpy(),
+        "작년 실적": last_year[m["actual"]].to_numpy(),
+        "올해 계획": this_year[m["plan"]].to_numpy(),
+    })
+
+
+def fmt_amount(value: float, metric: str) -> str:
+    """판매량은 '12,345 ㎥', 금액은 '1,234.5 백만원'. 값이 없으면 '-'"""
+    if pd.isna(value):
+        return "-"
+    m = METRICS[metric]
+    return f"{value:{m['fmt']}} {m['unit']}"
+
+
+def trend_tooltip(row: pd.Series, metric: str, site: str, year: int) -> str:
+    """월별 추이 툴팁: 제목(굵게) / 빈 줄 / 실적·계획 3줄 / 빈 줄 / 비율 2줄"""
+    actual, last, plan = row["올해 실적"], row["작년 실적"], row["올해 계획"]
+    rate = "-" if pd.isna(actual) or not plan else f"{actual / plan * 100:.1f}%"
+    if pd.isna(actual) or pd.isna(last) or not last:
+        yoy = "-"
+    else:
+        change = (actual - last) / abs(last) * 100
+        yoy = f"{'▲' if change > 0 else '▼' if change < 0 else '－'} {abs(change):.1f}%"
+    lines = [
+        f"<b>{year}년 {int(row['월'])}월 · {site}</b>",
+        "",
+        tooltip_line(f"{year}년 실적", fmt_amount(actual, metric)),
+        tooltip_line(f"{year - 1}년 실적", fmt_amount(last, metric)),
+        tooltip_line(f"{year}년 계획", fmt_amount(plan, metric)),
+        "",
+        tooltip_line("계획 달성률", rate),
+        tooltip_line("전년 증감률", yoy),
+    ]
+    return "<br>".join(lines)
+
+
+def trend_chart(table: pd.DataFrame, metric: str, site: str, year: int, base_month: int) -> go.Figure:
+    """1~12월 꺾은선: 올해 실적(진한 파랑), 작년 실적(회색), 올해 계획(연한 파랑 점선)"""
+    hover_texts = [trend_tooltip(row, metric, site, year) for _, row in table.iterrows()]
+    lines = [
+        # (열 이름, 범례 이름, 색, 선 모양)
+        ("올해 실적", f"{year}년 실적", ACTUAL_COLOR, "solid"),
+        ("작년 실적", f"{year - 1}년 실적", LAST_YEAR_COLOR, "solid"),
+        ("올해 계획", f"{year}년 계획", PLAN_COLOR, "dash"),
+    ]
+    fig = go.Figure()
+    for col, name, color, dash in lines:
+        if table[col].isna().all():  # 데이터가 없는 선(예: 2024년 실적)은 그리지 않음
+            continue
+        fig.add_scatter(
+            x=table["월"],
+            y=table[col],
+            name=name,
+            mode="lines+markers",
+            line=dict(color=color, width=2, dash=dash),
+            marker=dict(size=8),
+            hovertext=hover_texts,
+            hovertemplate="%{hovertext}<extra></extra>",
+        )
+    # 기준월 세로 점선
+    fig.add_vline(
+        x=base_month, line_dash="dot", line_color="#888888", line_width=1.5,
+        annotation_text=f"기준월 {base_month}월", annotation_position="top",
+        annotation_font=dict(size=12, color="#888888"),
+    )
+    fig.update_layout(
+        hovermode="closest",
+        hoverlabel=TOOLTIP_STYLE,
+        height=380,
+        margin=dict(t=40, b=10, l=10, r=10),
+        legend=dict(orientation="h", x=0, y=1.15),
+        xaxis=dict(tickvals=list(range(1, 13)), ticktext=[f"{mm}월" for mm in range(1, 13)],
+                   range=[0.5, 12.5]),
+        yaxis=dict(title=METRICS[metric]["unit"], tickformat=","),
+    )
+    return fig
+
+
+def annual_progress(df: pd.DataFrame, site: str, metric: str, year: int, base_month: int) -> dict:
+    """진도 관련 숫자 계산
+    - 연간 진도율       = 1월~기준월 누적 실적 ÷ 1~12월 계획 합계 × 100
+    - 누적 계획 대비 달성률 = 1월~기준월 누적 실적 ÷ 1월~기준월 누적 계획 × 100
+      (계획에 이미 계절성(겨울 비수기 등)이 반영돼 있어, 연간 진도율의 한계를 보완)"""
+    m = METRICS[metric]
+    rows = df if site == "전체" else df[df["사업장"] == site]
+    rows = rows[rows["월"].str.startswith(f"{year}-")]
+    until_base = rows["월"].str[5:].astype(int) <= base_month
+    cum_actual = rows.loc[until_base, m["actual"]].sum()
+    cum_plan = rows.loc[until_base, m["plan"]].sum()
+    annual_plan = rows[m["plan"]].sum()
+    return {
+        "누적 실적": cum_actual,
+        "누적 계획": cum_plan,
+        "연간 계획": annual_plan,
+        "연간 진도율": cum_actual / annual_plan * 100,
+        "누적 달성률": cum_actual / cum_plan * 100,
+    }
+
+
+# ---------------------------------------------------------------
+# 6. 화면 그리기
 # ---------------------------------------------------------------
 monthly = load_monthly(DATA_FILE)
 
@@ -291,3 +415,59 @@ st.dataframe(
     alt=f"{to_korean_month(selected)} 사업장별 판매량·매출액·영업이익과 계획 달성률",
 )
 st.caption("계획 달성률 = 실적 ÷ 계획 × 100. 100% 미만(계획 미달)은 빨간 글씨로 표시합니다.")
+
+# ---------------- 화면 3. 월별 추이 ----------------
+st.subheader("월별 추이")
+
+base_year, base_month = int(selected[:4]), int(selected[5:])
+site_options = ["전체", *sorted(monthly["사업장"].unique())]
+
+with st.container(horizontal=True):
+    metric = st.segmented_control(
+        "지표", list(METRICS), default="매출액", required=True, key="trend_metric")
+    trend_site = st.segmented_control(
+        "사업장", site_options, default="전체", required=True, key="trend_site")
+
+trend = yearly_table(monthly, trend_site, metric, base_year)
+# 올해 실적은 기준월까지만 표시 (기준월 이후는 아직 마감 전으로 봄)
+trend.loc[trend["월"] > base_month, "올해 실적"] = float("nan")
+
+st.markdown(f"**{metric} 월별 추이 · {trend_site}**")
+st.plotly_chart(
+    trend_chart(trend, metric, trend_site, base_year, base_month),
+    config=chart_config,
+    alt=f"{base_year}년 {trend_site} {metric} 월별 실적, 전년 실적, 계획 비교",
+)
+if trend["작년 실적"].isna().all():
+    st.caption(f"{base_year - 1}년 실적 데이터가 없어 작년 선은 표시하지 않습니다.")
+
+# 진도율: 시간 경과율 카드 1장 + 지표별(판매량·매출액·영업이익) 카드 3장
+st.markdown(f"**연간 진도 · {trend_site}** ({base_year}년 1월~{base_month}월 기준)")
+progress_cols = st.columns(1 + len(METRICS))
+
+with progress_cols[0], st.container(border=True, height="stretch"):
+    st.markdown("**시간 경과율**")
+    st.metric("기준월 ÷ 12", f"{base_month / 12 * 100:.1f}%")
+    st.caption(f"1년 12개월 중 {base_month}개월 경과")
+
+for col, name in zip(progress_cols[1:], METRICS):
+    p = annual_progress(monthly, trend_site, name, base_year, base_month)
+    cum_rate = f"{p['누적 달성률']:.1f}%"
+    if round(p["누적 달성률"], 1) < 100:  # 100% 미만은 빨간 글씨 (다른 화면과 같은 규칙)
+        cum_rate = f":red[**{cum_rate}**]"
+    with col, st.container(border=True, height="stretch"):
+        st.markdown(f"**{name}**")
+        st.metric("연간 진도율", f"{p['연간 진도율']:.1f}%")
+        st.markdown(f"누적 계획 대비 달성률 &nbsp; {cum_rate}")
+        st.caption(
+            f"누적 실적 {fmt_amount(p['누적 실적'], name)}  \n"
+            f"누적 계획 {fmt_amount(p['누적 계획'], name)}  \n"
+            f"연간 계획 {fmt_amount(p['연간 계획'], name)}"
+        )
+
+st.caption(
+    "연간 진도율 = 누적 실적 ÷ 연간 계획 · 시간 경과율 = 기준월 ÷ 12 · "
+    "누적 계획 대비 달성률 = 누적 실적 ÷ 기준월까지 누적 계획 (100% 미만은 빨간 글씨). "
+    "레미콘은 겨울(12~2월)이 비수기라 연간 진도율을 시간 경과율과 단순 비교하기 어렵습니다. "
+    "계절성이 반영된 누적 계획 대비 달성률을 함께 보세요."
+)
