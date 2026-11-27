@@ -6,6 +6,7 @@
 from pathlib import Path
 
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 
 # ---------------------------------------------------------------
@@ -14,6 +15,17 @@ import streamlit as st
 st.set_page_config(page_title="레미콘 실적 대시보드", page_icon="📊", layout="wide")
 
 DATA_FILE = Path(__file__).parent / "data" / "sample_data.xlsx"
+
+# 그래프·표 색상 (계획은 연한 파랑, 실적은 진한 파랑, 경고는 빨강)
+PLAN_COLOR = "#84b9f3"
+ACTUAL_COLOR = "#257de0"
+WARNING_RED = "#dc3c3d"
+
+# 툴팁 색상과 항목명-값 사이 간격
+TOOLTIP_TEXT = "#191919"     # 값 (진한 검정)
+TOOLTIP_LABEL = "#777777"    # 항목명 (회색)
+TOOLTIP_BORDER = "#dddddd"   # 테두리 (옅은 회색)
+GAP = " " * 4           # 줄바꿈 없는 빈칸 4개
 
 
 # ---------------------------------------------------------------
@@ -86,7 +98,123 @@ def kpi_card(label: str, value: str, vs_plan: str, vs_last_year: str) -> None:
 
 
 # ---------------------------------------------------------------
-# 4. 화면 그리기
+# 4. 사업장 비교용 계산·그래프·표
+# ---------------------------------------------------------------
+def add_rates(rows: pd.DataFrame) -> pd.DataFrame:
+    """영업이익률과 계획 달성률 계산"""
+    rows = rows.copy()
+    rows["영업이익률"] = rows["영업이익"] / rows["매출액"] * 100
+    rows["계획 영업이익률"] = rows["영업이익계획"] / rows["매출계획"] * 100
+    rows["판매량 달성률"] = rows["판매량"] / rows["판매계획량"] * 100
+    rows["매출 달성률"] = rows["매출액"] / rows["매출계획"] * 100
+    rows["영업이익 달성률"] = rows["영업이익"] / rows["영업이익계획"] * 100
+    return rows
+
+
+def site_summary(df: pd.DataFrame, ym: str) -> pd.DataFrame:
+    """선택한 달의 사업장별 실적과 계획 달성률"""
+    rows = df[df["월"] == ym].sort_values("사업장").reset_index(drop=True)
+    return add_rates(rows)
+
+
+def with_total_row(sites: pd.DataFrame) -> pd.DataFrame:
+    """사업장 표 맨 아래에 '합계' 줄 추가
+    - 금액·판매량은 더하고, 비율은 더한 값으로 다시 계산 (사업장 비율의 평균이 아님)"""
+    sum_cols = ["판매량", "판매계획량", "매출액", "매출계획", "영업이익", "영업이익계획"]
+    total = sites[sum_cols].sum().to_frame().T
+    total.insert(0, "사업장", "합계")
+    return pd.concat([sites, add_rates(total)], ignore_index=True)
+
+
+def bold_total_row(row: pd.Series) -> list[str]:
+    """합계 줄은 굵은 글씨"""
+    style = "font-weight: 700" if row["사업장"] == "합계" else ""
+    return [style] * len(row)
+
+
+def rate_label(rate: float) -> str:
+    """막대 위 달성률 글자: '95.3%'. 100% 미만은 빨간 글씨"""
+    text = f"{rate:.1f}%"
+    if round(rate, 1) < 100:
+        return f"<span style='color:{WARNING_RED}'><b>{text}</b></span>"
+    return text
+
+
+def tooltip_line(label: str, value: str) -> str:
+    """툴팁 한 줄: 회색 항목명 + 굵은 값"""
+    return f"<span style='color:{TOOLTIP_LABEL}'>{label}</span>{GAP}<b>{value}</b>"
+
+
+def tooltip_html(row: pd.Series, plan_col: str, actual_col: str, rate_col: str) -> str:
+    """사업장 하나의 툴팁 내용
+    사업장명(굵게) / 빈 줄 / 금액 2줄 / 빈 줄 / 비율 3줄"""
+    # 항목명 길이를 맞추기 위해 한글 폭의 빈칸(　)을 채움 → 값이 세로로 대략 나란히 보임
+    lines = [
+        f"<b>{row['사업장']}</b>",
+        "",
+        tooltip_line("계획", f"{row[plan_col]:,.1f} 백만원"),
+        tooltip_line("실적", f"{row[actual_col]:,.1f} 백만원"),
+        "",
+        tooltip_line("계획 달성률　　", f"{row[rate_col]:.1f}%"),
+        tooltip_line("실적 영업이익률", f"{row['영업이익률']:.1f}%"),
+        tooltip_line("계획 영업이익률", f"{row['계획 영업이익률']:.1f}%"),
+    ]
+    return "<br>".join(lines)
+
+
+def plan_vs_actual_chart(
+    rows: pd.DataFrame, plan_col: str, actual_col: str, rate_col: str
+) -> go.Figure:
+    """사업장별 계획(연한 파랑)과 실적(진한 파랑)을 나란히 놓은 막대그래프
+    실적 막대 위에는 계획 달성률을 표시"""
+    # 툴팁(마우스를 올리면 뜨는 상자): 계획·실적 막대 모두 같은 상자를 보여줌
+    hover_texts = [tooltip_html(row, plan_col, actual_col, rate_col) for _, row in rows.iterrows()]
+
+    fig = go.Figure()
+    for name, col, color in [("계획", plan_col, PLAN_COLOR), ("실적", actual_col, ACTUAL_COLOR)]:
+        is_actual = name == "실적"
+        fig.add_bar(
+            name=name,
+            x=rows["사업장"],
+            y=rows[col],
+            marker_color=color,
+            hovertext=hover_texts,
+            hovertemplate="%{hovertext}<extra></extra>",  # <extra></extra>: 옆에 붙는 계열 이름 숨김
+            text=[rate_label(r) for r in rows[rate_col]] if is_actual else None,
+            textposition="outside" if is_actual else None,  # 막대 바깥(위쪽)에 글자
+            cliponaxis=False,  # 글자가 그래프 영역 밖으로 나가도 잘리지 않게
+        )
+    fig.update_layout(
+        barmode="group",          # 막대를 나란히
+        bargap=0.35,              # 사업장 사이 간격
+        bargroupgap=0.08,         # 계획·실적 막대 사이 간격
+        barcornerradius=4,        # 막대 끝을 살짝 둥글게
+        hovermode="closest",      # 마우스를 올린 막대에 툴팁 하나만
+        hoverlabel=dict(          # 툴팁 모양: 흰 배경, 옅은 회색 테두리, 글자 14
+            bgcolor="white",
+            bordercolor=TOOLTIP_BORDER,
+            font=dict(size=14, color=TOOLTIP_TEXT),
+            align="left",
+        ),
+        height=340,
+        margin=dict(t=30, b=10, l=10, r=10),
+        legend=dict(orientation="h", x=0, y=1.12),
+        uniformtext=dict(minsize=11, mode="show"),  # 막대 위 글자 크기를 모두 같게
+        # 막대 위 글자가 들어갈 자리를 위해 세로축을 15% 여유 있게
+        yaxis=dict(title="백만원", tickformat=",",
+                   range=[0, rows[[plan_col, actual_col]].max().max() * 1.15]),
+    )
+    return fig
+
+
+def red_if_below_plan(value: float) -> str:
+    """계획 달성률이 100% 미만이면 빨간 글씨
+    (화면에 보이는 소수점 1자리 기준: 99.97%는 '100.0%'로 보이므로 빨간색으로 칠하지 않음)"""
+    return f"color: {WARNING_RED}; font-weight: 600" if round(value, 1) < 100 else ""
+
+
+# ---------------------------------------------------------------
+# 5. 화면 그리기
 # ---------------------------------------------------------------
 monthly = load_monthly(DATA_FILE)
 
@@ -124,3 +252,42 @@ for col, (label, value, plan_key, key, is_rate) in zip(columns, cards):
         )
 
 st.caption("계획 대비·전년 동월 대비는 증감률(%), 영업이익률은 차이(%p)로 표시합니다. 금액 단위: 백만원")
+
+# ---------------- 화면 2. 사업장 비교 ----------------
+st.subheader("사업장 비교")
+
+sites = site_summary(monthly, selected)
+chart_config = {"displayModeBar": False}  # 그래프 위 영어 도구 막대 숨김
+
+left, right = st.columns(2)
+with left:
+    st.markdown("**매출액: 계획 vs 실적**")
+    st.plotly_chart(
+        plan_vs_actual_chart(sites, "매출계획", "매출액", "매출 달성률"),
+        config=chart_config,
+        alt=f"{to_korean_month(selected)} 사업장별 매출액 계획과 실적 비교",
+    )
+with right:
+    st.markdown("**영업이익: 계획 vs 실적**")
+    st.plotly_chart(
+        plan_vs_actual_chart(sites, "영업이익계획", "영업이익", "영업이익 달성률"),
+        config=chart_config,
+        alt=f"{to_korean_month(selected)} 사업장별 영업이익 계획과 실적 비교",
+    )
+
+# 사업장별 표 + 합계 줄: 계획 달성률 100% 미만은 빨간 글씨
+rate_cols = ["판매량 달성률", "매출 달성률", "영업이익 달성률"]
+table = with_total_row(sites)[["사업장", "판매량", "매출액", "영업이익", "영업이익률", *rate_cols]]
+st.dataframe(
+    table.style.apply(bold_total_row, axis=1).map(red_if_below_plan, subset=rate_cols),
+    hide_index=True,
+    column_config={
+        "판매량": st.column_config.NumberColumn("판매량 (㎥)", format="%,d"),
+        "매출액": st.column_config.NumberColumn("매출액 (백만원)", format="%,.1f"),
+        "영업이익": st.column_config.NumberColumn("영업이익 (백만원)", format="%,.1f"),
+        "영업이익률": st.column_config.NumberColumn("영업이익률", format="%.1f%%"),
+        **{col: st.column_config.NumberColumn(col, format="%.1f%%") for col in rate_cols},
+    },
+    alt=f"{to_korean_month(selected)} 사업장별 판매량·매출액·영업이익과 계획 달성률",
+)
+st.caption("계획 달성률 = 실적 ÷ 계획 × 100. 100% 미만(계획 미달)은 빨간 글씨로 표시합니다.")
