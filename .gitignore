@@ -1,0 +1,23 @@
+# Streamlit 스킬 (Claude 작업용 도구라 GitHub에 올리지 않음)
+.agents/skills/developing-with-streamlit
+.claude/skills/developing-with-streamlit
+
+# 이 컴퓨터에만 필요한 Python 환경 (용량이 크고, 배포 서버는 requirements.txt로 따로 설치함)
+.venv/
+venv/
+
+# Python이 실행할 때 자동으로 만드는 임시 파일
+__pycache__/
+*.pyc
+
+# Streamlit 비밀 설정 (비밀번호 등이 들어갈 수 있음)
+.streamlit/secrets.toml
+
+# Claude 개인 설정
+.claude/settings.local.json
+
+# 엑셀을 열어 둘 때 생기는 임시 파일, 운영체제 파일
+~$*.xlsx
+Thumbs.db
+desktop.ini
+.DS_Store
