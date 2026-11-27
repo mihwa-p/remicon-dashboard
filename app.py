@@ -706,152 +706,171 @@ for col, (label, value, plan_key, key, is_rate) in zip(columns, cards):
 
 st.caption("계획 대비·전년 동월 대비는 증감률(%), 영업이익률은 차이(%p)로 표시합니다. 금액 단위: 백만원")
 
-# ---------------- 화면 2. 사업장 비교 ----------------
-st.subheader("사업장 비교")
-
-sites = site_summary(monthly, selected)
+# ---------------- 화면 선택: 화면 2∼4 중 하나만 보여줌 (요약 KPI는 항상 보임) ----------------
+# - 기준월·업로드 데이터는 사이드바에 있어 항상 유지됨
+# - 각 화면 안의 선택 버튼은 persist_state="page"로, 화면이 숨겨져 있는 동안에도 선택값을 기억함
+VIEWS = {"사업장 비교": "🏭", "월별 추이": "📈", "예산 집행": "💰"}
 chart_config = {"displayModeBar": False}  # 그래프 위 영어 도구 막대 숨김
-
-left, right = st.columns(2)
-with left:
-    st.markdown("**매출액: 계획 vs 실적**")
-    st.plotly_chart(
-        plan_vs_actual_chart(sites, "매출계획", "매출액", "매출 달성률"),
-        config=chart_config,
-        alt=f"{to_korean_month(selected)} 사업장별 매출액 계획과 실적 비교",
-    )
-with right:
-    st.markdown("**영업이익: 계획 vs 실적**")
-    st.plotly_chart(
-        plan_vs_actual_chart(sites, "영업이익계획", "영업이익", "영업이익 달성률"),
-        config=chart_config,
-        alt=f"{to_korean_month(selected)} 사업장별 영업이익 계획과 실적 비교",
-    )
-
-# 사업장별 표 + 합계 줄: 계획 달성률 100% 미만은 빨간 글씨
-rate_cols = ["판매량 달성률", "매출 달성률", "영업이익 달성률"]
-table = with_total_row(sites)[["사업장", "판매량", "매출액", "영업이익", "영업이익률", *rate_cols]]
-st.dataframe(
-    table.style.apply(bold_total_row, axis=1).map(red_if_below_plan, subset=rate_cols),
-    hide_index=True,
-    column_config={
-        "판매량": st.column_config.NumberColumn("판매량 (㎥)", format="%,d"),
-        "매출액": st.column_config.NumberColumn("매출액 (백만원)", format="%,.1f"),
-        "영업이익": st.column_config.NumberColumn("영업이익 (백만원)", format="%,.1f"),
-        "영업이익률": st.column_config.NumberColumn("영업이익률", format="%.1f%%"),
-        **{col: st.column_config.NumberColumn(col, format="%.1f%%") for col in rate_cols},
-    },
-    alt=f"{to_korean_month(selected)} 사업장별 판매량·매출액·영업이익과 계획 달성률",
-)
-st.caption("계획 달성률 = 실적 ÷ 계획 × 100. 100% 미만(계획 미달)은 빨간 글씨로 표시합니다.")
-
-# ---------------- 화면 3. 월별 추이 ----------------
-st.subheader("월별 추이")
-
 base_year, base_month = int(selected[:4]), int(selected[5:])
 site_options = ["전체", *sorted(monthly["사업장"].unique())]
 
-with st.container(horizontal=True):
-    metric = st.segmented_control(
-        "지표", list(METRICS), default="매출액", required=True, key="trend_metric")
-    trend_site = st.segmented_control(
-        "사업장", site_options, default="전체", required=True, key="trend_site")
-
-trend = yearly_table(monthly, trend_site, metric, base_year)
-# 올해 실적은 기준월까지만 표시 (기준월 이후는 아직 마감 전으로 봄)
-trend.loc[trend["월"] > base_month, "올해 실적"] = float("nan")
-
-st.markdown(f"**{metric} 월별 추이 · {trend_site}**")
-st.plotly_chart(
-    trend_chart(trend, metric, trend_site, base_year, base_month),
-    config=chart_config,
-    alt=f"{base_year}년 {trend_site} {metric} 월별 실적, 전년 실적, 계획 비교",
-)
-if trend["작년 실적"].isna().all():
-    st.caption(f"{base_year - 1}년 실적 데이터가 없어 작년 선은 표시하지 않습니다.")
-
-# 진도율: 시간 경과율 카드 1장 + 지표별(판매량·매출액·영업이익) 카드 3장
-st.markdown(f"**연간 진도 · {trend_site}** ({base_year}년 1월∼{base_month}월 기준)")
-progress_cols = st.columns(1 + len(METRICS))
-
-with progress_cols[0], st.container(border=True, height="stretch"):
-    st.markdown("**시간 경과율**")
-    st.metric("기준월 ÷ 12", f"{base_month / 12 * 100:.1f}%")
-    st.caption(f"1년 12개월 중 {base_month}개월 경과")
-
-for col, name in zip(progress_cols[1:], METRICS):
-    p = annual_progress(monthly, trend_site, name, base_year, base_month)
-    cum_rate = f"{p['누적 달성률']:.1f}%"
-    if round(p["누적 달성률"], 1) < 100:  # 100% 미만은 빨간 글씨 (다른 화면과 같은 규칙)
-        cum_rate = f":red[**{cum_rate}**]"
-    with col, st.container(border=True, height="stretch"):
-        st.markdown(f"**{name}**")
-        st.metric("연간 진도율", f"{p['연간 진도율']:.1f}%")
-        st.markdown(f"누적 계획 대비 달성률 &nbsp; {cum_rate}")
-        st.caption(
-            f"누적 실적 {fmt_amount(p['누적 실적'], name)}  \n"
-            f"누적 계획 {fmt_amount(p['누적 계획'], name)}  \n"
-            f"연간 계획 {fmt_amount(p['연간 계획'], name)}"
-        )
-
-st.caption(
-    "연간 진도율 = 누적 실적 ÷ 연간 계획 · 시간 경과율 = 기준월 ÷ 12 · "
-    "누적 계획 대비 달성률 = 누적 실적 ÷ 기준월까지 누적 계획 (100% 미만은 빨간 글씨). "
-    "레미콘은 겨울(12∼2월)이 비수기라 연간 진도율을 시간 경과율과 단순 비교하기 어렵습니다. "
-    "계절성이 반영된 누적 계획 대비 달성률을 함께 보세요."
+# 상위 메뉴: 구분선 → 안내 문구 → 버튼 → (바로 아래) 테두리 상자
+# 화면에서 버튼 묶음(세그먼트 버튼) 모양은 이 메뉴 하나뿐. 화면 안 선택은 드롭다운으로 만든다
+SELECT_WIDTH = 180  # 화면 안 드롭다운 폭 (px)
+st.divider()
+st.caption("상세 화면 선택")
+view = st.segmented_control(
+    "화면 선택", list(VIEWS), default="사업장 비교", required=True, key="view",
+    format_func=lambda name: f"{VIEWS[name]} {name}", label_visibility="collapsed",
 )
 
-# ---------------- 화면 4. 예산 집행 모니터링 ----------------
-st.subheader("예산 집행 모니터링")
+# 메뉴 바로 아래 테두리 상자: 선택한 화면 전체를 넣고, 맨 위에 화면 제목(소제목 크기)
+with st.container(border=True):
+    st.subheader(f"{VIEWS[view]} {view}")
 
-budget_site = st.segmented_control(
-    "사업장", site_options, default="전체", required=True, key="budget_site")
-site_budget = budget if budget_site == "전체" else budget[budget["사업장"] == budget_site]
-has_budget = site_budget.loc[site_budget["월"] == selected, "실행예산"].notna().any()
+    # ---------------- 화면 2. 사업장 비교 ----------------
+    if view == "사업장 비교":
+        sites = site_summary(monthly, selected)
 
-if not has_budget:  # 업로드 파일에 그 달 예산이 없을 때
-    st.info(f"{to_korean_month(selected)} · {budget_site}의 예산 실적 데이터가 없습니다.",
-            icon=":material/info:")
-else:
-    accounts = budget_by_account(budget, budget_site, selected)
-
-    # 상단 요약: 제조경비·판관비·합계, 당월과 누적을 나란히
-    summary_config = {
-        "계획예산": st.column_config.NumberColumn("계획예산 (백만원)", format="%,.1f"),
-        "실행예산": st.column_config.NumberColumn("실행예산 (백만원)", format="%,.1f"),
-        "집행률": st.column_config.NumberColumn("집행률", format="%.1f%%"),
-    }
-    sum_left, sum_right = st.columns(2)
-    for col, period, title in [
-        (sum_left, "당월", f"당월 ({to_korean_month(selected)})"),
-        (sum_right, "누적", f"누적 ({base_year}년 1월∼{base_month}월)"),
-    ]:
-        with col:
-            st.markdown(f"**{title} · {budget_site}**")
-            summary = budget_summary(accounts, period)
-            st.dataframe(
-                summary.style.apply(bold_total_label, axis=1).map(budget_rate_style, subset=["집행률"]),
-                hide_index=True,
-                column_config=summary_config,
-                alt=f"{title} {budget_site} 비용구분별 예산 집행 요약",
+        left, right = st.columns(2)
+        with left:
+            st.markdown("**매출액: 계획 vs 실적**")
+            st.plotly_chart(
+                plan_vs_actual_chart(sites, "매출계획", "매출액", "매출 달성률"),
+                config=chart_config,
+                alt=f"{to_korean_month(selected)} 사업장별 매출액 계획과 실적 비교",
+            )
+        with right:
+            st.markdown("**영업이익: 계획 vs 실적**")
+            st.plotly_chart(
+                plan_vs_actual_chart(sites, "영업이익계획", "영업이익", "영업이익 달성률"),
+                config=chart_config,
+                alt=f"{to_korean_month(selected)} 사업장별 영업이익 계획과 실적 비교",
             )
 
-    # 예산 초과 계정 경고 박스 (당월 기준)
-    over = accounts[accounts["당월 집행률"].map(is_over_budget)]
-    if over.empty:
-        st.success("당월 예산을 초과한 계정이 없습니다.", title="초과 계정 없음", icon=":material/check_circle:")
-    else:
-        names = ", ".join(f"{r['계정과목']}({r['당월 집행률']:.1f}%)" for _, r in over.iterrows())
-        st.error(names, title=f"예산 초과 계정 {len(over)}개 (당월)", icon=":material/warning:")
+        # 사업장별 표 + 합계 줄: 계획 달성률 100% 미만은 빨간 글씨
+        rate_cols = ["판매량 달성률", "매출 달성률", "영업이익 달성률"]
+        table = with_total_row(sites)[["사업장", "판매량", "매출액", "영업이익", "영업이익률", *rate_cols]]
+        st.dataframe(
+            table.style.apply(bold_total_row, axis=1).map(red_if_below_plan, subset=rate_cols),
+            hide_index=True,
+            column_config={
+                "판매량": st.column_config.NumberColumn("판매량 (㎥)", format="%,d"),
+                "매출액": st.column_config.NumberColumn("매출액 (백만원)", format="%,.1f"),
+                "영업이익": st.column_config.NumberColumn("영업이익 (백만원)", format="%,.1f"),
+                "영업이익률": st.column_config.NumberColumn("영업이익률", format="%.1f%%"),
+                **{col: st.column_config.NumberColumn(col, format="%.1f%%") for col in rate_cols},
+            },
+            alt=f"{to_korean_month(selected)} 사업장별 판매량·매출액·영업이익과 계획 달성률",
+        )
+        st.caption("계획 달성률 = 실적 ÷ 계획 × 100. 100% 미만(계획 미달)은 빨간 글씨로 표시합니다.")
 
-    # 계정별 표 (보고서 형식): 비용구분별 계정 → 소계, 맨 아래 합계
-    # 셀 병합(세로·가로로 칸 합치기)은 Streamlit 표 기능에 없어서, HTML 표를 직접 만들어 st.html로 표시
-    st.html(budget_report_html(
-        budget_report_table(accounts),
-        label=f"{to_korean_month(selected)} {budget_site} 계정별 예산 집행 현황",
-    ))
-    st.caption(
-        "금액 단위: 백만원. 예산 잔액 = 계획예산 − 실행예산, 집행률 = 실행예산 ÷ 계획예산 × 100. "
-        "집행률 열은 옅은 주황 배경으로 구분하고, 100% 초과 집행률과 마이너스 잔액(예산 초과 사용)은 "
-        "빨간 굵은 글씨로 표시합니다. 비용구분 안에서는 당월 집행률 높은 순으로 정렬합니다."
-    )
+    # ---------------- 화면 3. 월별 추이 ----------------
+    elif view == "월별 추이":
+        # 화면 안 선택은 드롭다운으로 (상위 메뉴 버튼과 헷갈리지 않게), 좁은 폭으로 왼쪽에 나란히
+        with st.container(horizontal=True):
+            metric = st.selectbox(
+                "지표", list(METRICS), index=list(METRICS).index("매출액"), key="trend_metric",
+                width=SELECT_WIDTH, persist_state="page")  # 다른 화면에 갔다 와도 선택값 유지
+            trend_site = st.selectbox(
+                "사업장", site_options, index=0, key="trend_site",
+                width=SELECT_WIDTH, persist_state="page")
+
+        trend = yearly_table(monthly, trend_site, metric, base_year)
+        # 올해 실적은 기준월까지만 표시 (기준월 이후는 아직 마감 전으로 봄)
+        trend.loc[trend["월"] > base_month, "올해 실적"] = float("nan")
+
+        st.markdown(f"**{metric} 월별 추이 · {trend_site}**")
+        st.plotly_chart(
+            trend_chart(trend, metric, trend_site, base_year, base_month),
+            config=chart_config,
+            alt=f"{base_year}년 {trend_site} {metric} 월별 실적, 전년 실적, 계획 비교",
+        )
+        if trend["작년 실적"].isna().all():
+            st.caption(f"{base_year - 1}년 실적 데이터가 없어 작년 선은 표시하지 않습니다.")
+
+        # 진도율: 시간 경과율 카드 1장 + 지표별(판매량·매출액·영업이익) 카드 3장
+        st.markdown(f"**연간 진도 · {trend_site}** ({base_year}년 1월∼{base_month}월 기준)")
+        progress_cols = st.columns(1 + len(METRICS))
+
+        with progress_cols[0], st.container(border=True, height="stretch"):
+            st.markdown("**시간 경과율**")
+            st.metric("기준월 ÷ 12", f"{base_month / 12 * 100:.1f}%")
+            st.caption(f"1년 12개월 중 {base_month}개월 경과")
+
+        for col, name in zip(progress_cols[1:], METRICS):
+            p = annual_progress(monthly, trend_site, name, base_year, base_month)
+            cum_rate = f"{p['누적 달성률']:.1f}%"
+            if round(p["누적 달성률"], 1) < 100:  # 100% 미만은 빨간 글씨 (다른 화면과 같은 규칙)
+                cum_rate = f":red[**{cum_rate}**]"
+            with col, st.container(border=True, height="stretch"):
+                st.markdown(f"**{name}**")
+                st.metric("연간 진도율", f"{p['연간 진도율']:.1f}%")
+                st.markdown(f"누적 계획 대비 달성률 &nbsp; {cum_rate}")
+                st.caption(
+                    f"누적 실적 {fmt_amount(p['누적 실적'], name)}  \n"
+                    f"누적 계획 {fmt_amount(p['누적 계획'], name)}  \n"
+                    f"연간 계획 {fmt_amount(p['연간 계획'], name)}"
+                )
+
+        st.caption(
+            "연간 진도율 = 누적 실적 ÷ 연간 계획 · 시간 경과율 = 기준월 ÷ 12 · "
+            "누적 계획 대비 달성률 = 누적 실적 ÷ 기준월까지 누적 계획 (100% 미만은 빨간 글씨). "
+            "레미콘은 겨울(12∼2월)이 비수기라 연간 진도율을 시간 경과율과 단순 비교하기 어렵습니다. "
+            "계절성이 반영된 누적 계획 대비 달성률을 함께 보세요."
+        )
+
+    # ---------------- 화면 4. 예산 집행 모니터링 ----------------
+    elif view == "예산 집행":
+        budget_site = st.selectbox(
+            "사업장", site_options, index=0, key="budget_site",
+            width=SELECT_WIDTH, persist_state="page")  # 다른 화면에 갔다 와도 선택값 유지
+        site_budget = budget if budget_site == "전체" else budget[budget["사업장"] == budget_site]
+        has_budget = site_budget.loc[site_budget["월"] == selected, "실행예산"].notna().any()
+
+        if not has_budget:  # 업로드 파일에 그 달 예산이 없을 때
+            st.info(f"{to_korean_month(selected)} · {budget_site}의 예산 실적 데이터가 없습니다.",
+                    icon=":material/info:")
+        else:
+            accounts = budget_by_account(budget, budget_site, selected)
+
+            # 상단 요약: 제조경비·판관비·합계, 당월과 누적을 나란히
+            summary_config = {
+                "계획예산": st.column_config.NumberColumn("계획예산 (백만원)", format="%,.1f"),
+                "실행예산": st.column_config.NumberColumn("실행예산 (백만원)", format="%,.1f"),
+                "집행률": st.column_config.NumberColumn("집행률", format="%.1f%%"),
+            }
+            sum_left, sum_right = st.columns(2)
+            for col, period, title in [
+                (sum_left, "당월", f"당월 ({to_korean_month(selected)})"),
+                (sum_right, "누적", f"누적 ({base_year}년 1월∼{base_month}월)"),
+            ]:
+                with col:
+                    st.markdown(f"**{title} · {budget_site}**")
+                    summary = budget_summary(accounts, period)
+                    st.dataframe(
+                        summary.style.apply(bold_total_label, axis=1).map(budget_rate_style, subset=["집행률"]),
+                        hide_index=True,
+                        column_config=summary_config,
+                        alt=f"{title} {budget_site} 비용구분별 예산 집행 요약",
+                    )
+
+            # 예산 초과 계정 경고 박스 (당월 기준)
+            over = accounts[accounts["당월 집행률"].map(is_over_budget)]
+            if over.empty:
+                st.success("당월 예산을 초과한 계정이 없습니다.", title="초과 계정 없음", icon=":material/check_circle:")
+            else:
+                names = ", ".join(f"{r['계정과목']}({r['당월 집행률']:.1f}%)" for _, r in over.iterrows())
+                st.error(names, title=f"예산 초과 계정 {len(over)}개 (당월)", icon=":material/warning:")
+
+            # 계정별 표 (보고서 형식): 비용구분별 계정 → 소계, 맨 아래 합계
+            # 셀 병합(세로·가로로 칸 합치기)은 Streamlit 표 기능에 없어서, HTML 표를 직접 만들어 st.html로 표시
+            st.html(budget_report_html(
+                budget_report_table(accounts),
+                label=f"{to_korean_month(selected)} {budget_site} 계정별 예산 집행 현황",
+            ))
+            st.caption(
+                "금액 단위: 백만원. 예산 잔액 = 계획예산 − 실행예산, 집행률 = 실행예산 ÷ 계획예산 × 100. "
+                "집행률 열은 옅은 주황 배경으로 구분하고, 100% 초과 집행률과 마이너스 잔액(예산 초과 사용)은 "
+                "빨간 굵은 글씨로 표시합니다. 비용구분 안에서는 당월 집행률 높은 순으로 정렬합니다."
+            )
