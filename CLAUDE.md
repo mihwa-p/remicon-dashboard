@@ -126,7 +126,9 @@ dashboard/
 │   └── sample_data.xlsx      # 가상 데이터
 ├── scripts/
 │   └── make_sample_data.py   # 가상 데이터 생성 스크립트
-└── src/                 # 데이터 불러오기, 계산, 그래프 함수
+├── docs/
+│   └── screenshot.png        # README용 화면 사진
+└── src/                 # (예정) 데이터 불러오기, 계산, 그래프 함수
 ```
 
 ## 작업 방식 (비개발 직군 사용자이므로, 작업 내용을 쉬운 말로 설명)
@@ -149,8 +151,11 @@ dashboard/
 7. 거래처별 판매·수금 화면
 8. ~~예산 집행 모니터링~~ (완료: 화면 4로 먼저 만듦. 사업장 버튼, 당월·누적 요약, 초과 계정 경고 박스, 보고서형 계정별 표(제조경비 계정 → 소계 → 판관비 계정 → 소계 → 합계, 그룹 안은 당월 집행률 순, 예산 잔액 열). 집행률 두 열 옅은 주황 배경, 100% 초과 집행률·마이너스 잔액 빨간 굵은 글씨. 셀 병합(비용구분 세로 병합, 소계·합계 가로 병합, 2줄 제목행 당월/누적) 때문에 HTML 표를 직접 만들어 st.html로 표시. 제목행 연하늘, 소계·합계는 집행률 열 포함 회색)
 9. ~~엑셀 업로드 기능~~ (완료: 화면 5. 사이드바 업로드 칸·양식 다운로드, 데이터 출처 배지, 시트·열·월 형식·숫자 칸 검사 후 문제 있으면 샘플 유지. 업로드 데이터는 st.session_state에만 보관하고 st.cache_data·파일로 저장하지 않음. 업로드 칸의 "Upload", "200MB per file" 글자는 Streamlit 기본 문구라 영어로 남아 있음)
-10. 디자인 다듬기와 README 작성
-11. GitHub 업로드 및 Streamlit Community Cloud 배포
+10. 디자인 다듬기와 README 작성 (README 완료: `README.md` + `docs/screenshot.png`. 코드 정리(src/ 분리)는 아직)
+11. ~~GitHub 업로드 및 Streamlit Community Cloud 배포~~ (완료)
+    - 저장소: https://github.com/mihwa-p/remicon-dashboard
+    - 배포 주소: https://remicon-dashboard.streamlit.app/ (Python 3.13, main 브랜치의 app.py)
+    - 커밋 후 push하면 배포된 앱도 자동으로 바뀐다. 이미 올린 커밋 기록은 바꾸지 않는다
 
 ## 배포 시 주의사항
 
