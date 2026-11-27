@@ -3,6 +3,7 @@
 - 실행 방법: .venv\\Scripts\\streamlit.exe run app.py
 """
 
+from html import escape
 from pathlib import Path
 
 import pandas as pd
@@ -52,6 +53,11 @@ METRICS = {
 @st.cache_data
 def load_monthly(path: Path) -> pd.DataFrame:
     return pd.read_excel(path, sheet_name="월별실적")
+
+
+@st.cache_data
+def load_budget(path: Path) -> pd.DataFrame:
+    return pd.read_excel(path, sheet_name="예산실적")
 
 
 def to_korean_month(ym: str) -> str:
@@ -338,7 +344,157 @@ def annual_progress(df: pd.DataFrame, site: str, metric: str, year: int, base_mo
 
 
 # ---------------------------------------------------------------
-# 6. 화면 그리기
+# 6. 예산 집행 모니터링용 계산·그래프·표
+# ---------------------------------------------------------------
+def budget_by_account(df: pd.DataFrame, site: str, ym: str) -> pd.DataFrame:
+    """계정별 당월·누적(1월~기준월) 계획예산, 실행예산, 집행률"""
+    rows = df if site == "전체" else df[df["사업장"] == site]
+    year, month = ym[:4], int(ym[5:])
+    in_year = rows[rows["월"].str.startswith(f"{year}-")]
+    cumulative = in_year[in_year["월"].str[5:].astype(int) <= month]
+    keys = ["비용구분", "계정과목"]
+
+    this_month = rows[rows["월"] == ym].groupby(keys, sort=False)[["계획예산", "실행예산"]].sum()
+    cum = cumulative.groupby(keys, sort=False)[["계획예산", "실행예산"]].sum()
+    table = pd.concat([this_month.add_prefix("당월 "), cum.add_prefix("누적 ")], axis=1).reset_index()
+    return add_budget_metrics(table).sort_values("당월 집행률", ascending=False).reset_index(drop=True)
+
+
+BUDGET_COLUMNS = ["계획예산", "실행예산", "예산 잔액", "집행률"]
+
+
+def add_budget_metrics(table: pd.DataFrame) -> pd.DataFrame:
+    """예산 잔액(= 계획예산 − 실행예산)과 집행률 계산, 열 순서 정리
+    열 순서: 비용구분, 계정과목, 당월 계획·실행·잔액·집행률, 누적 계획·실행·잔액·집행률"""
+    table = table.copy()
+    for period in ["당월", "누적"]:
+        table[f"{period} 예산 잔액"] = table[f"{period} 계획예산"] - table[f"{period} 실행예산"]
+        table[f"{period} 집행률"] = table[f"{period} 실행예산"] / table[f"{period} 계획예산"] * 100
+    order = ["비용구분", "계정과목"] + [f"{p} {c}" for p in ["당월", "누적"] for c in BUDGET_COLUMNS]
+    return table[order]
+
+
+def budget_report_table(accounts: pd.DataFrame) -> pd.DataFrame:
+    """보고서용 계정별 표
+    제조경비 계정들(당월 집행률 높은 순) → 제조경비 소계 → 판관비 계정들 → 판관비 소계 → 합계"""
+    amount_cols = [f"{p} {c}" for p in ["당월", "누적"] for c in ["계획예산", "실행예산"]]
+
+    def total_row(rows: pd.DataFrame, label: str) -> pd.DataFrame:
+        sums = rows[amount_cols].sum()
+        return pd.DataFrame([{"비용구분": label, "계정과목": "", **sums}])
+
+    parts = []
+    for cost_type in ["제조경비", "판관비"]:
+        group = accounts[accounts["비용구분"] == cost_type].sort_values("당월 집행률", ascending=False)
+        parts += [group, total_row(group, f"{cost_type} 소계")]
+    parts.append(total_row(accounts, "합계"))
+    # 소계·합계 줄의 잔액·집행률은 더한 금액으로 다시 계산 (계정 비율의 평균이 아님)
+    return add_budget_metrics(pd.concat(parts, ignore_index=True))
+
+
+def budget_summary(accounts: pd.DataFrame, period: str) -> pd.DataFrame:
+    """제조경비·판관비·합계별 계획예산, 실행예산, 집행률 (period: '당월' 또는 '누적')"""
+    cols = [f"{period} 계획예산", f"{period} 실행예산"]
+    by_type = accounts.groupby("비용구분", sort=False)[cols].sum()
+    by_type = by_type.reindex(["제조경비", "판관비"])
+    by_type.loc["합계"] = by_type.sum()
+    by_type.columns = ["계획예산", "실행예산"]
+    by_type["집행률"] = by_type["실행예산"] / by_type["계획예산"] * 100
+    return by_type.reset_index(names="구분")
+
+
+def is_over_budget(rate: float) -> bool:
+    """집행률 100% 초과 여부 (화면에 보이는 소수점 1자리 기준: 100.04%는 '100.0%'라 초과 아님)"""
+    return round(rate, 1) > 100
+
+
+def budget_rate_style(rate: float) -> str:
+    """집행률 글자색: 100% 초과만 빨간 굵은 글씨"""
+    return f"color: {WARNING_RED}; font-weight: 600" if is_over_budget(rate) else ""
+
+
+def bold_total_label(row: pd.Series) -> list[str]:
+    """요약 표의 '합계' 줄은 굵은 글씨"""
+    return ["font-weight: 700" if row["구분"] == "합계" else ""] * len(row)
+
+
+# 계정별 표 배경색 (반투명: 밝은 화면·어두운 화면 모두에서 글자가 읽히도록)
+TOTAL_ROW_BG = "rgba(128, 128, 128, 0.14)"   # 소계·합계 줄: 옅은 회색
+RATE_COLUMN_BG = "rgba(245, 140, 40, 0.12)"  # 집행률 두 열: 옅은 주황 (열을 눈에 띄게)
+
+
+HEADER_BG = "rgba(90, 170, 240, 0.18)"  # 제목행(열 이름 줄): 연하늘색
+
+# 계정별 표 꾸밈 (HTML 표에 적용하는 CSS)
+# - 소계·합계 줄의 회색이 집행률 열의 주황보다 우선 (tr.total td 규칙이 더 구체적이라 이김)
+BUDGET_TABLE_CSS = f"""
+<style>
+.budget-wrap {{ overflow-x: auto; }}
+.budget-report {{ width: 100%; border-collapse: collapse; font-size: 0.9rem; }}
+.budget-report th, .budget-report td {{
+    border: 1px solid rgba(128, 128, 128, 0.25); padding: 6px 10px; white-space: nowrap;
+}}
+.budget-report th {{ background: {HEADER_BG}; font-weight: 600; text-align: center; vertical-align: middle; }}
+.budget-report td.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
+.budget-report td.rate {{ background: {RATE_COLUMN_BG}; }}
+.budget-report td.group {{ vertical-align: middle; text-align: center; font-weight: 600; }}
+.budget-report tr.total td {{ background: {TOTAL_ROW_BG}; font-weight: 700; }}
+.budget-report .red {{ color: {WARNING_RED}; font-weight: 700; }}
+</style>
+"""
+
+
+def budget_report_html(report: pd.DataFrame, label: str) -> str:
+    """보고서형 계정별 표를 HTML로 만들기 (셀 병합 포함)
+    - 비용구분: 같은 그룹 계정 줄들을 세로로 합친 한 칸 (rowspan)
+    - 소계·합계: 비용구분·계정과목 두 칸을 가로로 합친 한 칸 (colspan)"""
+    value_cols = [f"{p} {c}" for p in ["당월", "누적"] for c in BUDGET_COLUMNS]
+
+    def value_cells(row: pd.Series) -> str:
+        cells = []
+        for col in value_cols:
+            value = row[col]
+            if col.endswith("집행률"):
+                red = " red" if is_over_budget(value) else ""
+                cells.append(f"<td class='num rate{red}'>{value:.1f}%</td>")
+            else:
+                red = " red" if col.endswith("잔액") and round(value, 1) < 0 else ""
+                cells.append(f"<td class='num{red}'>{value:,.1f}</td>")
+        return "".join(cells)
+
+    is_total = report["비용구분"].str.endswith("소계") | (report["비용구분"] == "합계")
+    group_sizes = report[~is_total]["비용구분"].value_counts()  # 그룹별 계정 수 = 세로로 합칠 줄 수
+
+    # 제목행 2줄: 위 줄은 '당월'·'누적'을 가로로 합친 칸, 아래 줄은 세부 열 이름 (표 폭을 줄이려고)
+    header = (
+        "<tr><th rowspan='2'>비용구분</th><th rowspan='2'>계정과목</th>"
+        + "".join(f"<th colspan='{len(BUDGET_COLUMNS)}'>{p}</th>" for p in ["당월", "누적"])
+        + "</tr><tr>"
+        + "".join(f"<th>{escape(c)}</th>" for _ in ["당월", "누적"] for c in BUDGET_COLUMNS)
+        + "</tr>"
+    )
+    body, seen = [], set()
+    for i, row in report.iterrows():
+        if is_total[i]:
+            first = f"<td colspan='2'>{escape(row['비용구분'])}</td>"
+            body.append(f"<tr class='total'>{first}{value_cells(row)}</tr>")
+            continue
+        group_cell = ""
+        if row["비용구분"] not in seen:  # 그룹 첫 줄에만 합친 칸을 넣음
+            seen.add(row["비용구분"])
+            size = group_sizes[row["비용구분"]]
+            group_cell = f"<td class='group' rowspan='{size}'>{escape(row['비용구분'])}</td>"
+        body.append(f"<tr>{group_cell}<td>{escape(row['계정과목'])}</td>{value_cells(row)}</tr>")
+
+    return (
+        f"{BUDGET_TABLE_CSS}<div class='budget-wrap'>"
+        f"<table class='budget-report' aria-label='{escape(label)}'>"
+        f"<thead>{header}</thead><tbody>{''.join(body)}</tbody></table></div>"
+    )
+
+
+# ---------------------------------------------------------------
+# 7. 화면 그리기
 # ---------------------------------------------------------------
 monthly = load_monthly(DATA_FILE)
 
@@ -442,7 +598,7 @@ if trend["작년 실적"].isna().all():
     st.caption(f"{base_year - 1}년 실적 데이터가 없어 작년 선은 표시하지 않습니다.")
 
 # 진도율: 시간 경과율 카드 1장 + 지표별(판매량·매출액·영업이익) 카드 3장
-st.markdown(f"**연간 진도 · {trend_site}** ({base_year}년 1월~{base_month}월 기준)")
+st.markdown(f"**연간 진도 · {trend_site}** ({base_year}년 1월∼{base_month}월 기준)")
 progress_cols = st.columns(1 + len(METRICS))
 
 with progress_cols[0], st.container(border=True, height="stretch"):
@@ -468,6 +624,54 @@ for col, name in zip(progress_cols[1:], METRICS):
 st.caption(
     "연간 진도율 = 누적 실적 ÷ 연간 계획 · 시간 경과율 = 기준월 ÷ 12 · "
     "누적 계획 대비 달성률 = 누적 실적 ÷ 기준월까지 누적 계획 (100% 미만은 빨간 글씨). "
-    "레미콘은 겨울(12~2월)이 비수기라 연간 진도율을 시간 경과율과 단순 비교하기 어렵습니다. "
+    "레미콘은 겨울(12∼2월)이 비수기라 연간 진도율을 시간 경과율과 단순 비교하기 어렵습니다. "
     "계절성이 반영된 누적 계획 대비 달성률을 함께 보세요."
+)
+
+# ---------------- 화면 4. 예산 집행 모니터링 ----------------
+st.subheader("예산 집행 모니터링")
+
+budget_site = st.segmented_control(
+    "사업장", site_options, default="전체", required=True, key="budget_site")
+accounts = budget_by_account(load_budget(DATA_FILE), budget_site, selected)
+
+# 상단 요약: 제조경비·판관비·합계, 당월과 누적을 나란히
+summary_config = {
+    "계획예산": st.column_config.NumberColumn("계획예산 (백만원)", format="%,.1f"),
+    "실행예산": st.column_config.NumberColumn("실행예산 (백만원)", format="%,.1f"),
+    "집행률": st.column_config.NumberColumn("집행률", format="%.1f%%"),
+}
+sum_left, sum_right = st.columns(2)
+for col, period, title in [
+    (sum_left, "당월", f"당월 ({to_korean_month(selected)})"),
+    (sum_right, "누적", f"누적 ({base_year}년 1월∼{base_month}월)"),
+]:
+    with col:
+        st.markdown(f"**{title} · {budget_site}**")
+        summary = budget_summary(accounts, period)
+        st.dataframe(
+            summary.style.apply(bold_total_label, axis=1).map(budget_rate_style, subset=["집행률"]),
+            hide_index=True,
+            column_config=summary_config,
+            alt=f"{title} {budget_site} 비용구분별 예산 집행 요약",
+        )
+
+# 예산 초과 계정 경고 박스 (당월 기준)
+over = accounts[accounts["당월 집행률"].map(is_over_budget)]
+if over.empty:
+    st.success("당월 예산을 초과한 계정이 없습니다.", title="초과 계정 없음", icon=":material/check_circle:")
+else:
+    names = ", ".join(f"{r['계정과목']}({r['당월 집행률']:.1f}%)" for _, r in over.iterrows())
+    st.error(names, title=f"예산 초과 계정 {len(over)}개 (당월)", icon=":material/warning:")
+
+# 계정별 표 (보고서 형식): 비용구분별 계정 → 소계, 맨 아래 합계
+# 셀 병합(세로·가로로 칸 합치기)은 Streamlit 표 기능에 없어서, HTML 표를 직접 만들어 st.html로 표시
+st.html(budget_report_html(
+    budget_report_table(accounts),
+    label=f"{to_korean_month(selected)} {budget_site} 계정별 예산 집행 현황",
+))
+st.caption(
+    "금액 단위: 백만원. 예산 잔액 = 계획예산 − 실행예산, 집행률 = 실행예산 ÷ 계획예산 × 100. "
+    "집행률 열은 옅은 주황 배경으로 구분하고, 100% 초과 집행률과 마이너스 잔액(예산 초과 사용)은 "
+    "빨간 굵은 글씨로 표시합니다. 비용구분 안에서는 당월 집행률 높은 순으로 정렬합니다."
 )
